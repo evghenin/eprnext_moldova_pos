@@ -3,7 +3,7 @@ import uuid
 
 import frappe
 from frappe import _
-from frappe.utils import flt
+from frappe.utils import cint, flt
 from erpnext_moldova_pos.services.pos_call_service import create_pos_call
 from erpnext_moldova_pos.services.pos_call_failure import raise_for_pos_call
 from erpnext_moldova_pos.services.pos_command_payload import build_sale_data
@@ -17,7 +17,9 @@ from erpnext_moldova_pos.services.pos_fiscal_receipt_service import (
 from erpnext_moldova_pos.services.pos_call_waiter import (
     wait_for_pos_call_result_short,
 )
+from pos_next.api.invoices import cash_refund_amount
 from pos_next.api.invoices import submit_invoice as original_method
+from pos_next.api.invoices import validate_return_refund
 from erpnext_moldova_pos.services.order_payments import restore as restore_order_payments
 
 
@@ -65,6 +67,11 @@ def submit_invoice(*args, **kwargs):
 
     if not pos_profile:
         return original_method(*args, **kwargs)
+
+    # A return is not a sale. Sending it as command "sale" makes the station
+    # compare a negative tender to a zero receipt total and reject the print.
+    if cint(invoice.get("is_return")):
+        return _submit_return(invoice, args, kwargs)
 
     profile = frappe.get_doc("POS Profile", pos_profile)
 
@@ -178,3 +185,48 @@ def _require_full_tender(invoice: dict, data) -> None:
             ).format(flt(paid, 2), flt(total, 2)),
             title=_("POS Station"),
         )
+
+
+def _submit_return(invoice, args, kwargs):
+    """Submit a return in ERPNext, then ask the station to pay cash back.
+
+    The full-tender sale check does not apply: a return payload has no positive
+    grand total. Cash-type refunds use the existing cash_withdrawal command with
+    reason refund (возврат). A failed withdrawal cancels the return.
+    """
+    validate_return_refund(invoice)
+    result = original_method(*args, **kwargs)
+
+    profile_name = invoice.get("pos_profile")
+    station = frappe.db.get_value("POS Profile", profile_name, "pos_station") if profile_name else None
+    cash_amount = cash_refund_amount(invoice)
+    if not station or cash_amount <= 0:
+        return result
+
+    invoice_name = result.get("name") if isinstance(result, dict) else None
+    pos_call = create_pos_call(
+        command="cash_withdrawal",
+        pos_station=station,
+        data={
+            "amount": flt(cash_amount),
+            "currency": invoice.get("currency"),
+            "reason": "refund",
+        },
+        invoice_reference_doctype="Sales Invoice",
+        invoice_reference_name=invoice_name,
+        include_uid=False,
+    )
+    status = wait_for_pos_call_result_short(pos_call.name, timeout=SHORT_WAIT_SECONDS)
+    if status != "Completed":
+        _cancel_return(invoice_name)
+        raise_for_pos_call(pos_call.name, status, _("the cash withdrawal"))
+    return result
+
+
+def _cancel_return(invoice_name):
+    if not invoice_name or not frappe.db.exists("Sales Invoice", invoice_name):
+        return
+    doc = frappe.get_doc("Sales Invoice", invoice_name)
+    doc.flags.ignore_permissions = True
+    if doc.docstatus == 1:
+        doc.cancel()
