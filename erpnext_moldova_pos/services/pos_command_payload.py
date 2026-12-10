@@ -136,7 +136,7 @@ def _sale_item(item: dict, company: str | None = None) -> dict:
 			).format(item.get("item_code") or item.get("item_name") or "—"),
 			title=_("POS Station"),
 		)
-	qty = flt(item.get("qty") if item.get("qty") is not None else item.get("stock_qty"))
+	qty = _qty(item.get("qty") if item.get("qty") is not None else item.get("stock_qty"))
 	base_price = flt(
 		item.get("base_price_list_rate")
 		or item.get("price_list_rate")
@@ -162,7 +162,12 @@ def _sale_item(item: dict, company: str | None = None) -> dict:
 	}
 
 
-def _line_discount(item: dict, qty: float) -> float:
+def _qty(value) -> int | float:
+	qty = flt(value)
+	return int(qty) if qty.is_integer() else qty
+
+
+def _line_discount(item: dict, qty: int | float) -> float:
 	"""Line discount. ERP stores discount_amount per unit."""
 
 	return flt(flt(item.get("discount_amount")) * qty, 2)

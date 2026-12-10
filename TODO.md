@@ -25,7 +25,7 @@ The first part is a concrete defect list. The second part is the architectural w
 - [x] Use one command key everywhere (`open_shift`, `close_shift`, `sale`). `handle_pos_call_result` looks up `open_shift`.
 - [ ] On `open_shift` failure or timeout after an ERPNext opening document exists, cancel or delete that document and emit the shift-closed event.
 - [ ] On `close_shift` failure or timeout, define the ERPNext rollback (do not leave a closed ERPNext shift against an open fiscal shift).
-- [ ] On `sale` failure before the invoice is submitted, stop and do not call the original `submit_invoice`.
+- [x] On `sale` failure before the invoice is submitted, stop and do not call the original `submit_invoice`.
 - [ ] If the fiscal sale succeeds and the ERPNext submit then fails, record the orphan fiscal receipt on the `POS Call` and add a reversal path.
 - [ ] Run the same post-handler from `mark_timed_out_pos_calls` when a call becomes `Timeout`.
 - [x] Send opening-shift balances (`mode_of_payment`, `amount` in currency units). `open_shift` does not name a device API.
