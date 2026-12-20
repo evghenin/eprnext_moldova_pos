@@ -24,6 +24,7 @@ def create_pos_call(
 	pos_service_receipt: str | None = None,
 	sale_uid: str | None = None,
 	include_uid: bool = True,
+	payload_extra: dict | None = None,
 ):
 	"""Create a POS Call in Pending state with a protocol-neutral payload."""
 
@@ -32,6 +33,15 @@ def create_pos_call(
 
 	device, _app = select_station_device_for_command(pos_station=pos_station, command=command)
 	payload_data = dict(data or {})
+	payload = {
+		"device": {
+			"serial_number": device.serial_number,
+		},
+		"user": get_fullname(frappe.session.user),
+		"data": payload_data,
+	}
+	if payload_extra:
+		payload.update(payload_extra)
 
 	doc = frappe.get_doc(
 		{
@@ -39,13 +49,7 @@ def create_pos_call(
 			"command": command,
 			"pos_station": pos_station,
 			"status": "Pending",
-			"payload": {
-				"device": {
-					"serial_number": device.serial_number,
-				},
-				"user": get_fullname(frappe.session.user),
-				"data": payload_data,
-			},
+			"payload": payload,
 			"opening_shift_reference_doctype": opening_shift_reference_doctype,
 			"opening_shift_reference_name": opening_shift_reference_name,
 			"closing_shift_reference_doctype": closing_shift_reference_doctype,
@@ -115,12 +119,18 @@ def complete_pos_call(
 
 
 def call_message(doc) -> dict:
-	"""Body shared by the socket event and one pull_calls element."""
+	"""Body shared by the socket event and one pull_calls element.
 
+	Station payload stays device, user and data. Opening context lives on the
+	call so a late Completed can still create POS Opening Shift.
+	"""
+
+	payload = dict(as_dict(doc.payload))
+	payload.pop("opening_context", None)
 	return {
 		"pos_call": doc.name,
 		"command": doc.command,
-		"payload": as_dict(doc.payload),
+		"payload": payload,
 	}
 
 

@@ -33,16 +33,22 @@ def mark_timed_out_pos_calls():
             continue
 
         if pos_call.command == "sale":
-            if pos_call.status != "Sent":
-                continue
-            pos_call.status = "Pending"
-            pos_call.created_date = now_datetime()
-            pos_call.save(ignore_permissions=True)
-            # A new attempt: claim and publish again. Timeout itself is not delivered.
-            if mark_pos_call_sent(pos_call.name):
-                pos_call.status = "Sent"
-                frappe.clear_document_cache("POS Call", pos_call.name)
+            # A sale stays queued until the station answers. push_result still accepts Sent.
+            if pos_call.status == "Pending":
+                if mark_pos_call_sent(pos_call.name):
+                    pos_call.status = "Sent"
+                    frappe.clear_document_cache("POS Call", pos_call.name)
+                    publish_pos_call(pos_call)
+            elif pos_call.status == "Sent":
                 publish_pos_call(pos_call)
+            if pos_call.status in ("Pending", "Sent"):
+                frappe.db.set_value(
+                    "POS Call",
+                    pos_call.name,
+                    "created_date",
+                    now_datetime(),
+                    update_modified=False,
+                )
             continue
 
         pos_call.status = "Timeout"

@@ -26,6 +26,7 @@ def submit_closing_shift(*args, **kwargs):
     pos_profile = closing_shift.get("pos_profile")
 
     if not pos_profile:
+        _assert_opening_shift(closing_shift)
         return _close_and_drop_unpaid_drafts(closing_shift, *args, **kwargs)
 
     profile = frappe.get_doc("POS Profile", pos_profile)
@@ -40,6 +41,7 @@ def submit_closing_shift(*args, **kwargs):
     # 2. Check if POS Station is configured
     if not profile.pos_station:
         # No POS integration — fallback to default behavior
+        _assert_opening_shift(closing_shift)
         return _close_and_drop_unpaid_drafts(closing_shift, *args, **kwargs)
 
     from erpnext_moldova_pos.services.pos_service_receipt_service import assert_shift_can_close
@@ -89,6 +91,15 @@ def submit_closing_shift(*args, **kwargs):
         post_closing_cash_collection(closing_name)
 
     return closing_data
+
+
+def _assert_opening_shift(closing_shift: dict) -> None:
+    opening_name = closing_shift.get("pos_opening_shift")
+    if not opening_name:
+        return
+    from erpnext_moldova_pos.services.pos_service_receipt_service import assert_shift_can_close
+
+    assert_shift_can_close(opening_name)
 
 
 def _existing_close_call(pos_station: str, opening_shift: str | None):
@@ -147,8 +158,13 @@ def _delete_unpaid_drafts(closing_shift: dict) -> None:
     else:
         return
 
+    from erpnext_moldova_pos.services.pos_fiscal_receipt_service import linked_draft_names
+
+    held = linked_draft_names()
     names = frappe.get_all("Sales Invoice", filters=filters, pluck="name")
     for name in names:
+        if name in held:
+            continue
         try:
             frappe.delete_doc("Sales Invoice", name, force=True, ignore_permissions=True)
         except Exception:

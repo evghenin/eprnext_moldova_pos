@@ -1,5 +1,6 @@
 """POS Fiscal Receipt lifecycle. The sale id sent to the terminal is a GUID on POS Fiscal Receipt.uid."""
 
+import hashlib
 import json
 import uuid
 
@@ -17,30 +18,25 @@ LOCKED_STATUSES = ("Open", "Unreconciled", "Registered")
 
 
 def prepare_sale_receipt(profile, invoice: dict) -> tuple:
-	"""Return (receipt, action). action is reuse, create, submit_only, or locked."""
+	"""Return (receipt, action).
+
+	action is reuse, create, submit_only, new_attempt, or already_invoiced.
+	A different cart does not wait on an older open receipt.
+	"""
 
 	sale = build_sale_data(invoice)
-	cart_key = _cart_key(sale)
+	cart_key = cart_key_for_invoice(invoice)
+	cashier = get_fullname(frappe.session.user)
+	shift = invoice.get("posa_pos_opening_shift")
 	requested = invoice.get("fiscal_receipt")
-	open_receipts = _open_receipts(profile.pos_station, get_fullname(frappe.session.user))
 
 	if requested:
-		receipt = frappe.get_doc("POS Fiscal Receipt", requested)
-		if receipt.pos_station != profile.pos_station or receipt.status not in LOCKED_STATUSES:
-			frappe.throw(_("POS Fiscal Receipt {0} cannot be used for this sale.").format(requested))
-		if receipt.resolution == "Printed" and not _linked_sale(receipt):
-			return receipt, "submit_only"
-		if receipt.cart_key != cart_key:
-			_throw_locked(receipt)
-		return receipt, "reuse"
+		receipt = _requested_receipt(requested, profile, cashier, shift)
+		return _receipt_action(profile, invoice, sale, cart_key, receipt)
 
-	for receipt in open_receipts:
-		if receipt.resolution == "Printed" and not _linked_sale(receipt) and receipt.cart_key == cart_key:
-			return receipt, "submit_only"
-		if receipt.cart_key == cart_key and receipt.status == "Open":
-			return receipt, "reuse"
-		if receipt.status in ("Open", "Unreconciled"):
-			_throw_locked(receipt)
+	receipt = _same_cart_receipt(profile.pos_station, cashier, shift, cart_key)
+	if receipt:
+		return _receipt_action(profile, invoice, sale, cart_key, receipt)
 
 	return _insert_receipt(profile, invoice, sale, cart_key), "create"
 
@@ -79,7 +75,10 @@ def _http_url(value) -> str:
 def mark_registered(receipt_name: str, result: dict) -> None:
 	receipt = as_dict(result).get("receipt") or {}
 	shift = as_dict(result).get("shift") or {}
-	values = {"status": "Registered", "receipt_state": "Printed"}
+	current = frappe.db.get_value("POS Fiscal Receipt", receipt_name, "status")
+	values = {"receipt_state": "Printed"}
+	if current != "Invoiced":
+		values["status"] = "Registered"
 	number = receipt.get("receipt_number")
 	if number not in (None, ""):
 		values["receipt_number"] = str(number)
@@ -499,41 +498,142 @@ def _insert_receipt(profile, invoice: dict, sale: dict, cart_key: str):
 	return doc
 
 
-def _cart_key(sale: dict) -> str:
-	payload = {
-		"amount": flt(sale.get("amount")),
-		"items": [
+def cart_key_for_invoice(invoice: dict) -> str:
+	"""Same goods, quantities, prices and total. Payments are not part of the sale identity."""
+
+	items = []
+	line_total = 0.0
+	for item in invoice.get("items") or []:
+		qty = flt(item.get("qty") if item.get("qty") is not None else item.get("quantity"))
+		price = flt(item.get("rate") if item.get("rate") is not None else item.get("price"))
+		line_total += flt(qty * price)
+		items.append(
 			{
-				"code": item.get("code"),
-				"qty": flt(item.get("qty")),
-				"price": flt(item.get("price")),
-				"amount": flt(item.get("amount")),
-				"tax": [flt(rate) for rate in item.get("tax_rates") or []],
+				"code": item.get("item_code") or item.get("code"),
+				"qty": qty,
+				"price": price,
 			}
-			for item in sale.get("items") or []
-		],
-		"payments": [
-			{"method": row.get("method"), "amount": flt(row.get("amount"))}
-			for row in sale.get("payments") or []
-		],
+		)
+	# Line totals stay the same from the cart draft through submit. Tax can change grand_total.
+	payload = {
+		"amount": flt(line_total),
+		"items": items,
 	}
-	return frappe.generate_hash(json.dumps(payload, sort_keys=True, default=str), length=16)
+	raw = json.dumps(payload, sort_keys=True, default=str)
+	return hashlib.sha256(raw.encode()).hexdigest()[:16]
 
 
-def _open_receipts(pos_station: str, cashier: str):
-	names = frappe.get_all(
-		"POS Fiscal Receipt",
-		filters={
-			"pos_station": pos_station,
-			"cashier": cashier,
-			"status": ["in", ["Open", "Unreconciled"]],
-			"sales_invoice": ["is", "not set"],
-			"sales_order": ["is", "not set"],
+def draft_name_for_update(data: dict) -> str | None:
+	"""Draft already tied to this cart. A different cart must not reuse it.
+
+	An in-flight sale keeps the draft as it was queued. A finished refusal
+	returns the same draft so the next attempt can rewrite its payments.
+	"""
+
+	if data.get("doctype") == "Sales Order":
+		return data.get("name")
+	if data.get("name"):
+		return data.get("name")
+	if not data.get("pos_profile"):
+		return None
+	profile = frappe.get_doc("POS Profile", data.get("pos_profile"))
+	if not profile.pos_station:
+		return None
+	cart_key = cart_key_for_invoice(data)
+	cashier = get_fullname(frappe.session.user)
+	shift = data.get("posa_pos_opening_shift")
+	requested = data.get("fiscal_receipt")
+	receipt = None
+	if requested and frappe.db.exists("POS Fiscal Receipt", requested):
+		receipt = frappe.get_doc("POS Fiscal Receipt", requested)
+		if receipt.pos_station != profile.pos_station or receipt.cart_key != cart_key:
+			receipt = None
+	if not receipt:
+		receipt = _same_cart_receipt(profile.pos_station, cashier, shift, cart_key)
+	if not receipt or _invoice_submitted(receipt):
+		return None
+	if receipt.status == "Open" and inflight_sale_call(receipt.name):
+		return receipt.sales_invoice or receipt.sales_order
+	if receipt.status == "Rejected":
+		return receipt.sales_invoice or receipt.sales_order
+	if receipt.status in ("Open", "Registered", "Unreconciled"):
+		return receipt.sales_invoice or receipt.sales_order
+	return None
+
+
+def inflight_sale_call(receipt_name: str):
+	name = frappe.db.get_value(
+		"POS Call",
+		{
+			"command": "sale",
+			"pos_fiscal_receipt": receipt_name,
+			"status": ["in", ["Pending", "Sent"]],
 		},
-		order_by="creation asc",
-		pluck="name",
+		"name",
+		order_by="creation desc",
 	)
-	return [frappe.get_doc("POS Fiscal Receipt", name) for name in names]
+	if not name:
+		return None
+	return frappe.get_doc("POS Call", name)
+
+
+def linked_draft_names() -> set:
+	names = set(
+		frappe.get_all(
+			"POS Fiscal Receipt",
+			filters={"sales_invoice": ["is", "set"]},
+			pluck="sales_invoice",
+		)
+	)
+	queued = frappe.get_all(
+		"POS Call",
+		filters={"command": "sale", "status": ["in", ["Pending", "Sent"]], "invoice_name": ["is", "set"]},
+		pluck="invoice_name",
+	)
+	names.update(queued)
+	return names
+
+
+def unfinished_sale_blockers(opening_shift: str) -> list[str]:
+	"""Sales that must finish before a Z-report. Rejected and Invoiced do not hold the shift."""
+
+	blockers = []
+	receipts = frappe.get_all(
+		"POS Fiscal Receipt",
+		filters={"pos_opening_shift": opening_shift, "status": ["in", ["Open", "Registered"]]},
+		fields=["name", "status", "sales_invoice"],
+	)
+	for row in receipts:
+		if row.status == "Open":
+			blockers.append(_("POS Fiscal Receipt {0} is still open.").format(row.name))
+			continue
+		if not row.sales_invoice or cint_docstatus("Sales Invoice", row.sales_invoice) != 1:
+			blockers.append(
+				_("POS Fiscal Receipt {0} is printed and Sales Invoice {1} is not submitted.").format(
+					row.name, row.sales_invoice or "—"
+				)
+			)
+	calls = frappe.get_all(
+		"POS Call",
+		filters={"command": "sale", "status": ["in", ["Pending", "Sent"]]},
+		fields=["name", "pos_fiscal_receipt", "status"],
+	)
+	held = {row.name for row in receipts}
+	for call in calls:
+		if call.pos_fiscal_receipt in held or _call_on_shift(call.pos_fiscal_receipt, opening_shift):
+			blockers.append(_("POS Call {0} is still {1}.").format(call.name, call.status))
+	return blockers
+
+
+def _call_on_shift(receipt_name: str | None, opening_shift: str) -> bool:
+	if not receipt_name:
+		return False
+	return frappe.db.get_value("POS Fiscal Receipt", receipt_name, "pos_opening_shift") == opening_shift
+
+
+def cint_docstatus(doctype: str, name: str) -> int:
+	value = frappe.db.get_value(doctype, name, "docstatus")
+	return int(value or 0)
 
 
 def _get_receipt_started(receipt_name: str) -> bool:
@@ -567,7 +667,78 @@ def _command_in_flight(pos_station: str, command: str, *, shift_id: str | None =
 
 
 def _linked_sale(receipt) -> str | None:
-	return receipt.sales_invoice or receipt.sales_order
+	"""A draft link does not close the sale. Only a submitted invoice does."""
+
+	if receipt.sales_invoice and cint_docstatus("Sales Invoice", receipt.sales_invoice) == 1:
+		return receipt.sales_invoice
+	if receipt.sales_order and cint_docstatus("Sales Order", receipt.sales_order) == 1:
+		return receipt.sales_order
+	return None
+
+
+def _invoice_submitted(receipt) -> bool:
+	return bool(_linked_sale(receipt))
+
+
+def _requested_receipt(name: str, profile, cashier: str, shift: str | None):
+	if not frappe.db.exists("POS Fiscal Receipt", name):
+		frappe.throw(_("POS Fiscal Receipt {0} cannot be used for this sale.").format(name))
+	receipt = frappe.get_doc("POS Fiscal Receipt", name)
+	if receipt.pos_station != profile.pos_station:
+		frappe.throw(_("POS Fiscal Receipt {0} cannot be used for this sale.").format(name))
+	if shift and receipt.pos_opening_shift and receipt.pos_opening_shift != shift:
+		frappe.throw(_("POS Fiscal Receipt {0} cannot be used for this sale.").format(name))
+	if receipt.cashier and cashier and receipt.cashier != cashier:
+		frappe.throw(_("POS Fiscal Receipt {0} cannot be used for this sale.").format(name))
+	return receipt
+
+
+def _same_cart_receipt(pos_station: str, cashier: str, shift: str | None, cart_key: str):
+	filters = {
+		"pos_station": pos_station,
+		"cashier": cashier,
+		"cart_key": cart_key,
+		"status": ["in", ["Open", "Registered", "Rejected", "Unreconciled"]],
+	}
+	if shift:
+		filters["pos_opening_shift"] = shift
+	names = frappe.get_all(
+		"POS Fiscal Receipt",
+		filters=filters,
+		order_by="creation desc",
+		pluck="name",
+	)
+	for name in names:
+		receipt = frappe.get_doc("POS Fiscal Receipt", name)
+		if _invoice_submitted(receipt):
+			continue
+		if receipt.status == "Registered":
+			return receipt
+		if receipt.status == "Open":
+			return receipt
+		if receipt.status == "Rejected" and (receipt.sales_invoice or receipt.sales_order):
+			return receipt
+		if receipt.status == "Unreconciled":
+			return receipt
+	return None
+
+
+def _receipt_action(profile, invoice: dict, sale: dict, cart_key: str, receipt):
+	if _invoice_submitted(receipt) and receipt.cart_key == cart_key:
+		return receipt, "already_invoiced"
+	if receipt.status == "Registered" and receipt.cart_key == cart_key:
+		return receipt, "submit_only"
+	if receipt.status == "Open" and receipt.cart_key == cart_key:
+		return receipt, "reuse"
+	if receipt.status in ("Rejected", "Unreconciled") and receipt.cart_key == cart_key:
+		fresh = _insert_receipt(profile, invoice, sale, cart_key)
+		draft = receipt.sales_invoice or receipt.sales_order
+		if draft:
+			link_field = "sales_order" if receipt.sales_order and not receipt.sales_invoice else "sales_invoice"
+			frappe.db.set_value("POS Fiscal Receipt", fresh.name, link_field, draft, update_modified=False)
+			fresh.set(link_field, draft)
+		return fresh, "create"
+	return _insert_receipt(profile, invoice, sale, cart_key), "create"
 
 
 def _throw_locked(receipt) -> None:

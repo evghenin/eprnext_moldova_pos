@@ -130,6 +130,14 @@ def load_printed(receipt_name: str, receipt_id: str | None = None) -> dict:
 def assert_shift_can_close(opening_shift: str) -> None:
 	if _pending(opening_shift):
 		frappe.throw(_("Confirm whether the cash movement receipt was printed before closing the shift."))
+	from erpnext_moldova_pos.services.pos_fiscal_receipt_service import unfinished_sale_blockers
+
+	blockers = unfinished_sale_blockers(opening_shift)
+	if blockers:
+		frappe.throw(
+			_("The shift cannot close while a sale is unfinished.") + "<br>" + "<br>".join(blockers),
+			title=_("POS Station"),
+		)
 
 
 def apply_to_expected_cash(opening_shift: str, payments: list, cash_mode: str) -> tuple[float, float]:

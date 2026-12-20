@@ -10,10 +10,12 @@ from erpnext_moldova_pos.services.pos_command_payload import build_sale_data
 from erpnext_moldova_pos.services.pos_fiscal_receipt_service import (
     begin_attempt,
     finish_invoice,
+    inflight_sale_call,
     link_failure_response,
     mark_rejected,
     prepare_sale_receipt,
 )
+from erpnext_moldova_pos.services.pos_sale_cycle import complete_printed_sale, invoice_payload
 from erpnext_moldova_pos.services.pos_call_waiter import (
     wait_for_pos_call_result_short,
 )
@@ -98,45 +100,80 @@ def submit_invoice(*args, **kwargs):
 
     receipt, action = prepare_sale_receipt(profile, invoice)
     sale_doctype = invoice.get("doctype") or "Sales Invoice"
-    if action == "submit_only":
-        return _submit_original(args, kwargs, receipt, unreconciled=True, doctype=sale_doctype)
+    draft_name = invoice.get("name") or receipt.sales_invoice
+    if draft_name and sale_doctype == "Sales Invoice":
+        frappe.db.set_value(
+            "POS Fiscal Receipt",
+            receipt.name,
+            "sales_invoice",
+            draft_name,
+            update_modified=False,
+        )
+        receipt.sales_invoice = draft_name
 
-    pos_call = create_pos_call(
-        command="sale",
-        pos_station=profile.pos_station,
-        data=build_sale_data(invoice),
-        invoice_reference_doctype=sale_doctype,
-        invoice_reference_name=None,
-        pos_fiscal_receipt=receipt.name,
-        sale_uid=_receipt_uid(receipt),
-    )
-    receipt.db_set("pos_call", pos_call.name, update_modified=False)
-    serial = (pos_call.payload.get("device") or {}).get("serial_number")
-    if serial and not receipt.device_serial:
-        receipt.db_set("device_serial", serial, update_modified=False)
-    begin_attempt(receipt)
+    if action == "already_invoiced":
+        payload = invoice_payload(receipt.sales_invoice)
+        payload["fiscal_receipt"] = receipt.name
+        return payload
+
+    if action == "submit_only":
+        if sale_doctype != "Sales Invoice":
+            return _submit_original(args, kwargs, receipt, unreconciled=True, doctype=sale_doctype)
+        return _close_sale(receipt, draft_name, kwargs.get("data"))
+
+    pos_call = inflight_sale_call(receipt.name) if action == "reuse" else None
+    if not pos_call:
+        pos_call = create_pos_call(
+            command="sale",
+            pos_station=profile.pos_station,
+            data=build_sale_data(invoice),
+            invoice_reference_doctype=sale_doctype,
+            invoice_reference_name=draft_name,
+            pos_fiscal_receipt=receipt.name,
+            sale_uid=_receipt_uid(receipt),
+        )
+        receipt.db_set("pos_call", pos_call.name, update_modified=False)
+        serial = (pos_call.payload.get("device") or {}).get("serial_number")
+        if serial and not receipt.device_serial:
+            receipt.db_set("device_serial", serial, update_modified=False)
+        begin_attempt(receipt)
+    elif draft_name and not pos_call.invoice_name:
+        frappe.db.set_value("POS Call", pos_call.name, "invoice_name", draft_name, update_modified=False)
 
     try:
-        status = wait_for_pos_call_result_short(
-            pos_call.name,
-            timeout=SHORT_WAIT_SECONDS,
-        )
+        status = pos_call.status if pos_call.status in ("Completed", "Failed") else None
+        if not status:
+            status = wait_for_pos_call_result_short(
+                pos_call.name,
+                timeout=SHORT_WAIT_SECONDS,
+            )
+        if status != "Completed":
+            status = frappe.db.get_value("POS Call", pos_call.name, "status")
 
         if status == "Failed":
             mark_rejected(receipt.name)
             raise_for_pos_call(pos_call.name, status, _("the sale"))
 
         if status != "Completed":
-            return link_failure_response(receipt)
+            response = link_failure_response(receipt)
+            response["sales_invoice"] = draft_name
+            return response
 
-        return _submit_original(
-            args, kwargs, receipt, unreconciled=False, pos_call_name=pos_call.name, doctype=sale_doctype
-        )
+        if sale_doctype != "Sales Invoice":
+            return _submit_original(
+                args, kwargs, receipt, unreconciled=False, pos_call_name=pos_call.name, doctype=sale_doctype
+            )
+        return _close_sale(receipt, draft_name, kwargs.get("data"))
     except frappe.ValidationError:
         raise
     except Exception:
         # The terminal may already have printed. A 500 leaves the cashier with no recovery.
         frappe.db.rollback()
+        invoice_name = draft_name or frappe.db.get_value("POS Fiscal Receipt", receipt.name, "sales_invoice")
+        if invoice_name and frappe.db.get_value("Sales Invoice", invoice_name, "docstatus") == 1:
+            payload = invoice_payload(invoice_name)
+            payload["fiscal_receipt"] = receipt.name
+            return payload
         frappe.log_error(title="POS sale interrupted", message=frappe.get_traceback())
         return link_failure_response(receipt)
 
@@ -150,6 +187,18 @@ def _receipt_uid(receipt) -> str:
     uid = str(uuid.uuid4())
     receipt.db_set("uid", uid, update_modified=False)
     return uid
+
+
+def _close_sale(receipt, draft_name: str | None, data) -> dict:
+    if isinstance(data, str):
+        data = json.loads(data) if data else {}
+    data = data or {}
+    write_off = flt(data.get("write_off_amount"))
+    if draft_name and write_off:
+        frappe.db.set_value("Sales Invoice", draft_name, "write_off_amount", write_off, update_modified=False)
+    payload = complete_printed_sale(receipt.name)
+    payload["fiscal_receipt"] = receipt.name
+    return payload
 
 
 def _submit_original(

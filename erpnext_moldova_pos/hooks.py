@@ -39,7 +39,10 @@ app_license = "mit"
 # page_js = {"page" : "public/js/file.js"}
 
 # include js in doctype views
-doctype_js = {"POS Closing Shift": "public/js/pos_closing_shift.js"}
+doctype_js = {
+    "POS Closing Shift": "public/js/pos_closing_shift.js",
+    "Sales Invoice": "public/js/sales_invoice.js",
+}
 # doctype_list_js = {"doctype" : "public/js/doctype_list.js"}
 # doctype_tree_js = {"doctype" : "public/js/doctype_tree.js"}
 # doctype_calendar_js = {"doctype" : "public/js/doctype_calendar.js"}
@@ -195,6 +198,8 @@ override_whitelisted_methods = {
         "erpnext_moldova_pos.overrides.pos_next.update_invoice.update_invoice",
     "pos_next.api.invoices.submit_invoice":
         "erpnext_moldova_pos.overrides.pos_next.submit_invoice.submit_invoice",
+    "pos_next.api.invoices.cleanup_old_drafts":
+        "erpnext_moldova_pos.overrides.pos_next.cleanup_old_drafts.cleanup_old_drafts",
 }
 
 # each overriding function accepts a `data` argument;
