@@ -1,5 +1,7 @@
 # ERPNext Moldova POS
 
+Version **2.0**. Compatible with **Termina Agent 0.2**.
+
 Frappe app that connects [POSNext](https://github.com/evghenin/POSNext) to a station agent. The agent talks to the fiscal device. ERPNext sends a protocol-neutral command and stores the agent's normalized result. Device-specific encoding (SmartOne, MCR, and others) lives in the agent.
 
 The cashier stays in POSNext. This app turns shift open, sale, and shift close into commands for a station agent. The agent pulls commands from ERPNext and pushes the terminal result back. ERPNext does not open a connection to the device.
@@ -90,6 +92,7 @@ flowchart LR
 
 - ERPNext
 - POSNext (`pos_next`)
+- Termina Agent 0.2
 - Python >= 3.10
 - Bench
 
@@ -106,16 +109,16 @@ POSNext methods below are overridden. If the POS Profile has no `pos_station`, t
 
 Flow:
 
-1. The override creates a **POS Call** for the station on the POS Profile and marks it `Sent`. After the request commits, ERP publishes `pos_call` to that station's service user.
+1. The override creates a **POS Call** (`Pending`) for the station on the POS Profile. After the request commits, ERP publishes `pos_call` to that station's service user. The event only names the call. The command body is taken with `pull_calls`.
 2. The device is chosen from the station's device list. Current commands accept the `All-in-One` app role.
 3. The cashier request polls until the call is `Completed` or `Failed`.
-4. The station agent receives `pos_call` on the socket, or calls `pull_calls` when the socket is down. It runs the command on the terminal, then calls `push_result`.
+4. The station agent receives `pos_call` on the socket, or calls `pull_calls` when the socket is down. `pull_calls` marks the call `Sent`. The agent runs the command on the terminal, then calls `push_result`.
 5. On success, the original POSNext method runs and the opening or closing shift is linked back to the call. A later close for the same station reuses a `close_shift` call that is still `Pending`, `Sent`, or `Completed` and has no closing shift linked. `Failed` starts a new call.
 6. A scheduler job marks calls still `Pending` or `Sent` after 5 minutes as `Timeout`, except `sale`, which is published once more.
 
-`POS Call` statuses: `Pending`, `Sent`, `Completed`, `Failed`, `Timeout`.
+`POS Call` statuses: `Pending`, `Sent`, `Completed`, `Failed`, `Timeout`, `Canceled`.
 
-A call is published and returned only while it is `Sent`. `pull_calls` keeps returning that call until `push_result`. `push_result` is accepted from `Sent`. A repeat push for `Completed` or `Failed` returns `{ "duplicate": true }` and does not change the document. A `Timeout` is not published and is not returned. A `sale` that the scheduler puts back to `Pending` is claimed and published again.
+A new call stays `Pending` until `pull_calls` claims it. The socket event is a wake-up, not delivery of the command. `pull_calls` keeps returning a `Sent` call until `push_result`. `push_result` is accepted from `Sent`. A repeat push for `Completed` or `Failed` returns `{ "duplicate": true }` and does not change the document. A `Timeout` is not published and is not returned. A `sale` still `Pending` or `Sent` after 5 minutes is published once more; its timer starts over.
 
 Commands are `open_shift`, `close_shift`, `sale`, `cash_deposit`, `cash_withdrawal`, `list_shifts`, `list_shift_receipts`, and `get_receipt`. `open_shift` asks the station to report device state and carries opening cash. It does not name a device API. Amounts are currency units and quantities are counts. The station adapter encodes them for the device.
 
@@ -246,7 +249,9 @@ flowchart TB
 
 `POS Call.command`: `open_shift`, `close_shift`, `sale`, `cash_deposit`, `cash_withdrawal`, `list_shifts`, `list_shift_receipts`, `get_receipt`.
 
-`POS Call.status`: `Pending` → `Sent` → `Completed` or `Failed`. `Timeout` is set by the scheduler and is not sent to the station. A `sale` still `Sent` after 5 minutes is claimed again and published once more; its timer starts over.
+`POS Call.status`: `Pending` → `Sent` → `Completed` or `Failed`. `Pending` means the station has not taken the call. `Sent` is set only by `pull_calls`. `Timeout` is set by the scheduler and is not sent to the station. `Canceled` means a `Pending` sale was dropped because the cashier repeated the same cart with a different payment. A `sale` still `Pending` or `Sent` after 5 minutes is published once more; its timer starts over.
+
+A retry of the same unfinished cart keeps the same draft and the same fiscal receipt. Payments are not part of that identity. If the sale call is still `Pending` and the cashier chooses another tender, ERP cancels that call, rewrites the draft and the waiting receipt, then `submit_invoice` creates a new `sale` with the same `uid`. If the call is already `Sent`, a different tender is refused: the previous command is already on the station.
 
 `POS Fiscal Receipt.status`: `Open`, `Registered`, `Invoiced`, `Unreconciled`, `Not Found`, `Rejected`.
 
@@ -291,11 +296,11 @@ The timestamp must be within 60 seconds of the server time. A valid signature sw
 | `pull_calls` | `/api/method/erpnext_moldova_pos.api.pos_station.pull_calls` |
 | `push_result` | `/api/method/erpnext_moldova_pos.api.pos_station.push_result` |
 
-`socket_login` takes `pos_station` and the same `X-POS-*` headers. It returns `sid` and `user`. The previous session of that service user is cleared. The sid lasts 10 minutes. The agent connects to Frappe Socket.IO with that sid and listens for `pos_call`.
+`socket_login` takes `pos_station` and the same `X-POS-*` headers. It returns `sid` and `user`. The previous session of that service user is cleared. The sid lasts 10 minutes. The agent connects to Frappe Socket.IO with that sid and listens for `pos_call`. The event body is `{ "pos_call": "<name>" }`. It does not carry `command` or `payload`.
 
-`pull_calls` takes `pos_station` and returns up to 10 open calls (`pos_call`, `command`, `payload`). `Sent` calls are included again until `push_result`. A `Pending` call is included only after this request marks it `Sent`. The socket event uses the same object.
+`pull_calls` takes `pos_station` and returns up to 10 open calls (`pos_call`, `command`, `payload`). `Sent` calls are included again until `push_result`. A `Pending` call is included only after this request marks it `Sent`. This is the only claim.
 
-`push_result` takes `pos_call`, `success`, and `payload`. It completes a `Sent` call and runs the command post-handler. `payload` is stored on `POS Call.result`.
+`push_result` takes `pos_call`, `success`, and `payload`. It completes a `Sent` call and runs the command post-handler. `payload` is stored on `POS Call.result`. A `Pending` call is rejected.
 
 Payload sent to the station:
 
@@ -405,7 +410,7 @@ Every 2 minutes:
 
 `erpnext_moldova_pos.services.pos_call_timeout_watcher.mark_timed_out_pos_calls`
 
-Calls in `Pending` or `Sent` older than 5 minutes become `Timeout`, except `sale`. A sale with no station result returns to `Pending` and is pulled again with the same `data.uid`. Silence is not a rejection.
+Calls in `Pending` or `Sent` older than 5 minutes become `Timeout`, except `sale`. A sale with no station result keeps its status, is published once more, and is pulled again with the same `data.uid`. Silence is not a rejection.
 
 ## Installation
 

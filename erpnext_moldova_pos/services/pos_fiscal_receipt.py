@@ -10,7 +10,7 @@ from frappe.utils import flt, now_datetime
 from frappe.utils.file_manager import save_file
 
 from erpnext_moldova_pos.services.mev_qr import _matrix
-from erpnext_moldova_pos.services.pos_command_payload import PAYMENT_LABELS
+from erpnext_moldova_pos.services.pos_command_payload import PAYMENT_LABELS, format_qty
 _WIDTH = 40
 _PAGE_WIDTH_MM = 57
 _MARGIN_MM = 4
@@ -245,7 +245,7 @@ def render_receipt_text(context: dict) -> str:
 		lines.append(_center(f"Numărul de inregistrare: {context['registration']}"))
 		lines.append("")
 	for item in context["items"]:
-		lines.append(_pair(item["name"], f"{_qty(item['qty'])} x {_money(item['price'])}"))
+		lines.append(_pair(item["name"], f"{format_qty(item['qty'])} x {_money(item['price'])}"))
 		total = _money(item["total"])
 		letter = str(item.get("letter") or "").strip()
 		lines.append(_pair("", f"{total} {letter}" if letter else total))
@@ -347,7 +347,4 @@ def _money(value) -> str:
 def _percent(rate) -> str:
 	return f"{flt(rate):.2f}%"
 
-
-def _qty(value) -> str:
-	return f"{flt(value):.3f}"
 

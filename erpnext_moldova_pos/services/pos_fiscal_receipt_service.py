@@ -8,11 +8,15 @@ import frappe
 from frappe import _
 from frappe.utils import flt, get_datetime, get_fullname, now_datetime
 
+from erpnext_moldova_pos.services.pos_call_service import as_dict, cancel_pending_pos_call, create_pos_call
+from erpnext_moldova_pos.services.pos_command_payload import (
+	PAYMENT_LABELS,
+	build_sale_data,
+	payment_method,
+	sale_payments,
+)
 from erpnext_moldova_pos.services.pos_fiscal_receipt import attach_fiscal_receipt_pdf
-from erpnext_moldova_pos.services.pos_call_service import as_dict, create_pos_call
-from erpnext_moldova_pos.services.pos_command_payload import build_sale_data, payment_method, sale_payments
 from erpnext_moldova_pos.services.receipt_match import match_device_receipts, match_shift
-
 
 LOCKED_STATUSES = ("Open", "Unreconciled", "Registered")
 
@@ -54,7 +58,9 @@ def link_failure_response(receipt) -> dict:
 		)
 	else:
 		outcome = "link_failure"
-		message = _("The connection to the terminal failed.")
+		message = _(
+			"The connection to the terminal failed. The problem is most likely with the agent service. Restart the service or reboot the computer."
+		)
 	return {
 		"outcome": outcome,
 		"fiscal_receipt": receipt.name,
@@ -577,6 +583,182 @@ def inflight_sale_call(receipt_name: str):
 	return frappe.get_doc("POS Call", name)
 
 
+def latest_sale_call(receipt_name: str):
+	name = frappe.db.get_value(
+		"POS Call",
+		{
+			"command": "sale",
+			"pos_fiscal_receipt": receipt_name,
+			"status": ["!=", "Canceled"],
+		},
+		"name",
+		order_by="creation desc",
+	)
+	if not name:
+		return None
+	return frappe.get_doc("POS Call", name)
+
+
+def receipt_had_sale_call(receipt_name: str) -> bool:
+	return bool(
+		frappe.db.exists("POS Call", {"command": "sale", "pos_fiscal_receipt": receipt_name})
+	)
+
+
+def lock_fiscal_receipt(receipt_name: str) -> None:
+	"""Take the receipt row before any consistent read of that sale."""
+
+	if not receipt_name:
+		return
+	frappe.db.sql(
+		"SELECT name FROM `tabPOS Fiscal Receipt` WHERE name=%s FOR UPDATE",
+		(receipt_name,),
+	)
+
+
+def prepare_sale_payment_change(receipt, invoice: dict) -> dict:
+	"""Cancel an unclaimed sale when the cashier changes tender. Do not create the new call here.
+
+	Returns {"replaced": bool, "call": inflight call or None}.
+	A Sent call with a different tender is refused and left unchanged.
+	"""
+
+	lock_fiscal_receipt(receipt.name)
+	frappe.clear_document_cache("POS Fiscal Receipt", receipt.name)
+	receipt = frappe.get_doc("POS Fiscal Receipt", receipt.name)
+	requested = _invoice_payment_pairs(invoice)
+	call = inflight_sale_call(receipt.name)
+	if call:
+		frappe.db.sql(
+			"SELECT name FROM `tabPOS Call` WHERE name=%s FOR UPDATE",
+			(call.name,),
+		)
+		frappe.clear_document_cache("POS Call", call.name)
+		call = frappe.get_doc("POS Call", call.name)
+		queued = _call_payment_pairs(call)
+		stored = _receipt_payment_pairs(receipt)
+		if queued != stored:
+			frappe.throw(
+				_("POS Fiscal Receipt {0} payments do not match the queued terminal call.").format(receipt.name),
+				title=_("POS Station"),
+			)
+		if requested == queued:
+			return {"replaced": False, "call": call}
+		if call.status == "Sent":
+			_refuse_sent_payment_change(queued, requested)
+		if call.status != "Pending":
+			return {"replaced": False, "call": call}
+		if not cancel_pending_pos_call(call.name):
+			status = frappe.db.get_value("POS Call", call.name, "status")
+			if status == "Sent":
+				_refuse_sent_payment_change(queued, requested)
+			if status in ("Pending", "Sent"):
+				frappe.throw(
+					_("POS Call {0} could not be cancelled for a payment change.").format(call.name),
+					title=_("POS Station"),
+				)
+		_write_draft_payments(receipt, invoice)
+		_write_receipt_payments(receipt, invoice)
+		return {"replaced": True, "call": None}
+
+	if receipt.status == "Open":
+		stored = _receipt_payment_pairs(receipt)
+		if requested != stored:
+			_write_draft_payments(receipt, invoice)
+			_write_receipt_payments(receipt, invoice)
+			return {"replaced": True, "call": None}
+	return {"replaced": False, "call": None}
+
+
+def _invoice_payment_pairs(invoice: dict) -> list[tuple]:
+	return sorted(
+		(row["method"], flt(row["amount"], 2))
+		for row in sale_payments(invoice.get("payments") or [])
+		if flt(row.get("amount"))
+	)
+
+
+def _call_payment_pairs(call) -> list[tuple]:
+	rows = (as_dict(call.payload).get("data") or {}).get("payments") or []
+	return sorted(
+		(str(row.get("method") or ""), flt(row.get("amount"), 2))
+		for row in rows
+		if isinstance(row, dict) and flt(row.get("amount"))
+	)
+
+
+def _receipt_payment_pairs(receipt) -> list[tuple]:
+	return sorted(
+		(str(row.payment_type or ""), flt(row.amount, 2))
+		for row in (receipt.get("payments") or [])
+		if flt(row.amount)
+	)
+
+
+def _payment_label_text(pairs: list[tuple]) -> str:
+	labels = []
+	for method, _amount in pairs:
+		label = PAYMENT_LABELS.get(method) or method or "—"
+		if label not in labels:
+			labels.append(label)
+	return ", ".join(labels) or "—"
+
+
+def _refuse_sent_payment_change(queued: list[tuple], requested: list[tuple]) -> None:
+	frappe.throw(
+		_(
+			"The previous sale is already on the station with {0}. Wait for that result before paying with {1}."
+		).format(_payment_label_text(queued), _payment_label_text(requested)),
+		title=_("POS Station"),
+	)
+
+
+def _write_receipt_payments(receipt, invoice: dict) -> None:
+	doc = frappe.get_doc("POS Fiscal Receipt", receipt.name)
+	doc.set(
+		"payments",
+		[
+			{
+				"payment_type": row.get("method"),
+				"mode_of_payment": row.get("mode_of_payment"),
+				"amount": row.get("amount"),
+			}
+			for row in sale_payments(invoice.get("payments") or [])
+		],
+	)
+	doc.flags.ignore_permissions = True
+	doc.save()
+	receipt.payments = doc.payments
+
+
+def _write_draft_payments(receipt, invoice: dict) -> None:
+	draft_name = receipt.sales_invoice
+	if not draft_name or invoice.get("doctype") == "Sales Order":
+		return
+	if not frappe.db.exists("Sales Invoice", draft_name):
+		return
+	if frappe.db.get_value("Sales Invoice", draft_name, "docstatus") != 0:
+		return
+	doc = frappe.get_doc("Sales Invoice", draft_name)
+	doc.set("payments", [])
+	for payment in invoice.get("payments") or []:
+		amount = flt(payment.get("amount"))
+		mode = payment.get("mode_of_payment")
+		if not amount or not mode:
+			continue
+		account = frappe.db.get_value(
+			"Mode of Payment Account",
+			{"parent": mode, "company": doc.company},
+			"default_account",
+		)
+		doc.append(
+			"payments",
+			{"mode_of_payment": mode, "amount": amount, "account": account},
+		)
+	doc.flags.ignore_permissions = True
+	doc.save()
+
+
 def linked_draft_names() -> set:
 	names = set(
 		frappe.get_all(
@@ -683,6 +865,8 @@ def _invoice_submitted(receipt) -> bool:
 def _requested_receipt(name: str, profile, cashier: str, shift: str | None):
 	if not frappe.db.exists("POS Fiscal Receipt", name):
 		frappe.throw(_("POS Fiscal Receipt {0} cannot be used for this sale.").format(name))
+	lock_fiscal_receipt(name)
+	frappe.clear_document_cache("POS Fiscal Receipt", name)
 	receipt = frappe.get_doc("POS Fiscal Receipt", name)
 	if receipt.pos_station != profile.pos_station:
 		frappe.throw(_("POS Fiscal Receipt {0} cannot be used for this sale.").format(name))
@@ -709,6 +893,8 @@ def _same_cart_receipt(pos_station: str, cashier: str, shift: str | None, cart_k
 		pluck="name",
 	)
 	for name in names:
+		lock_fiscal_receipt(name)
+		frappe.clear_document_cache("POS Fiscal Receipt", name)
 		receipt = frappe.get_doc("POS Fiscal Receipt", name)
 		if _invoice_submitted(receipt):
 			continue

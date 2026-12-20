@@ -7,7 +7,8 @@ from erpnext_moldova_pos.services.order_payments import payments_from_update, re
 from erpnext_moldova_pos.services.pos_fiscal_receipt_service import (
 	cart_key_for_invoice,
 	draft_name_for_update,
-	inflight_sale_call,
+	lock_fiscal_receipt,
+	prepare_sale_payment_change,
 )
 
 
@@ -16,8 +17,10 @@ def update_invoice(data):
 	"""Keep Sales Order tender. The draft itself cannot store payment rows.
 
 	A retry of the same unfinished sale reuses the draft stored on its receipt.
-	While that sale call is still Pending or Sent, the draft and its payments stay as queued.
-	A different cart does not receive the previous sale's draft.
+	While that sale call is still Sent, or still Pending with the same tender,
+	the draft stays as queued. A Pending call with a different tender is cancelled
+	and the same draft is rewritten. A different cart does not receive the previous
+	sale's draft.
 	"""
 
 	parsed = json.loads(data) if isinstance(data, str) else dict(data or {})
@@ -42,11 +45,28 @@ def update_invoice(data):
 
 
 def _held_draft(data: dict):
-	"""Return the queued draft unchanged. The station already has the old payments."""
+	"""Return the queued draft when the tender is unchanged. Rewrite it when Pending and the tender changed."""
 
+	receipt = _open_receipt_for_update(data)
+	if not receipt:
+		return None
+	draft = receipt.sales_invoice or data.get("name")
+	if not draft or not frappe.db.exists("Sales Invoice", draft):
+		return None
+	prepared = prepare_sale_payment_change(receipt, data)
+	if prepared.get("replaced"):
+		return None
+	if prepared.get("call"):
+		return frappe.get_doc("Sales Invoice", draft).as_dict()
+	return None
+
+
+def _open_receipt_for_update(data: dict):
 	receipt = None
 	receipt_name = data.get("fiscal_receipt")
 	if receipt_name and frappe.db.exists("POS Fiscal Receipt", receipt_name):
+		lock_fiscal_receipt(receipt_name)
+		frappe.clear_document_cache("POS Fiscal Receipt", receipt_name)
 		receipt = frappe.get_doc("POS Fiscal Receipt", receipt_name)
 	elif data.get("name"):
 		found = frappe.db.get_value(
@@ -55,6 +75,8 @@ def _held_draft(data: dict):
 			"name",
 		)
 		if found:
+			lock_fiscal_receipt(found)
+			frappe.clear_document_cache("POS Fiscal Receipt", found)
 			receipt = frappe.get_doc("POS Fiscal Receipt", found)
 	if not receipt:
 		found_draft = draft_name_for_update(data)
@@ -65,15 +87,14 @@ def _held_draft(data: dict):
 				"name",
 			)
 			if found:
+				lock_fiscal_receipt(found)
+				frappe.clear_document_cache("POS Fiscal Receipt", found)
 				receipt = frappe.get_doc("POS Fiscal Receipt", found)
 	if not receipt or receipt.cart_key != cart_key_for_invoice(data):
 		return None
-	if not inflight_sale_call(receipt.name):
+	if receipt.status != "Open":
 		return None
-	draft = receipt.sales_invoice or data.get("name")
-	if not draft or not frappe.db.exists("Sales Invoice", draft):
-		return None
-	return frappe.get_doc("Sales Invoice", draft).as_dict()
+	return receipt
 
 
 def _drop_foreign_draft(data: dict) -> None:

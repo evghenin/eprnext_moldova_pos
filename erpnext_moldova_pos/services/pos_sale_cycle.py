@@ -268,7 +268,11 @@ def _link_finished_sale(receipt, invoice_name: str) -> None:
 	finish_invoice(receipt.name, invoice_name, unreconciled=False, doctype="Sales Invoice")
 	call_name = receipt.pos_call or frappe.db.get_value(
 		"POS Call",
-		{"command": "sale", "pos_fiscal_receipt": receipt.name},
+		{
+			"command": "sale",
+			"pos_fiscal_receipt": receipt.name,
+			"status": ["!=", "Canceled"],
+		},
 		"name",
 		order_by="creation desc",
 	)
@@ -294,7 +298,11 @@ def _receipt_for_state(fiscal_receipt: str | None, sales_invoice: str | None):
 def _latest_sale_call(receipt_name: str):
 	name = frappe.db.get_value(
 		"POS Call",
-		{"command": "sale", "pos_fiscal_receipt": receipt_name},
+		{
+			"command": "sale",
+			"pos_fiscal_receipt": receipt_name,
+			"status": ["!=", "Canceled"],
+		},
 		"name",
 		order_by="creation desc",
 	)
@@ -315,6 +323,8 @@ def _state_message(receipt, docstatus, call) -> str:
 		return failure_message(_("the sale"), call.status if call else "Failed", result)
 	if call and call.status in ("Pending", "Sent"):
 		return _("The receipt is being sent to the terminal and printed. Please wait.")
+	if call and call.status == "Canceled":
+		return _("The previous terminal call was cancelled. Repeat the payment.")
 	return _("The POS station did not answer in time for {0}.").format(_("the sale"))
 
 

@@ -23,7 +23,7 @@ def wait_for_pos_call_result_short(
             "status",
         )
 
-        if status in ("Completed", "Failed"):
+        if status in ("Completed", "Failed", "Canceled"):
             return status
 
         time.sleep(poll_interval)

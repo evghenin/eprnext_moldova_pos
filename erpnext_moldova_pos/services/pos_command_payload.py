@@ -136,7 +136,7 @@ def _sale_item(item: dict, company: str | None = None) -> dict:
 			).format(item.get("item_code") or item.get("item_name") or "—"),
 			title=_("POS Station"),
 		)
-	qty = _qty(item.get("qty") if item.get("qty") is not None else item.get("stock_qty"))
+	qty = compact_qty(item.get("qty") if item.get("qty") is not None else item.get("stock_qty"))
 	base_price = flt(
 		item.get("base_price_list_rate")
 		or item.get("price_list_rate")
@@ -162,9 +162,45 @@ def _sale_item(item: dict, company: str | None = None) -> dict:
 	}
 
 
-def _qty(value) -> int | float:
+def compact_qty(value) -> int | float:
+	"""Quantity without trailing zeros: 1.000 -> 1, 1.500 -> 1.5."""
+
 	qty = flt(value)
-	return int(qty) if qty.is_integer() else qty
+	if float(qty).is_integer():
+		return int(qty)
+	text = f"{float(qty):.10f}".rstrip("0").rstrip(".")
+	if "." not in text:
+		return int(text)
+	return float(text)
+
+
+def format_qty(value) -> str:
+	"""Printed quantity on a receipt copy: 1, 1.5, not 1.000 or 1.500."""
+
+	return str(compact_qty(value))
+
+
+def compact_quantities(payload: dict) -> dict:
+	"""Drop trailing zeros from item quantities in a call payload or station result."""
+
+	if not isinstance(payload, dict):
+		return payload
+	_compact_item_qty(payload.get("items"))
+	data = payload.get("data")
+	if isinstance(data, dict):
+		_compact_item_qty(data.get("items"))
+	receipt = payload.get("receipt")
+	if isinstance(receipt, dict):
+		_compact_item_qty(receipt.get("items"))
+	return payload
+
+
+def _compact_item_qty(items) -> None:
+	if not isinstance(items, list):
+		return
+	for row in items:
+		if isinstance(row, dict) and row.get("qty") is not None:
+			row["qty"] = compact_qty(row.get("qty"))
 
 
 def _line_discount(item: dict, qty: int | float) -> float:

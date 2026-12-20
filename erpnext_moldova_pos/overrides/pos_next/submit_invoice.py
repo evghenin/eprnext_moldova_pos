@@ -11,9 +11,12 @@ from erpnext_moldova_pos.services.pos_fiscal_receipt_service import (
     begin_attempt,
     finish_invoice,
     inflight_sale_call,
+    latest_sale_call,
     link_failure_response,
     mark_rejected,
+    prepare_sale_payment_change,
     prepare_sale_receipt,
+    receipt_had_sale_call,
 )
 from erpnext_moldova_pos.services.pos_sale_cycle import complete_printed_sale, invoice_payload
 from erpnext_moldova_pos.services.pos_call_waiter import (
@@ -121,8 +124,20 @@ def submit_invoice(*args, **kwargs):
             return _submit_original(args, kwargs, receipt, unreconciled=True, doctype=sale_doctype)
         return _close_sale(receipt, draft_name, kwargs.get("data"))
 
+    if action == "reuse":
+        latest = latest_sale_call(receipt.name)
+        if latest and latest.status == "Completed":
+            if sale_doctype != "Sales Invoice":
+                return _submit_original(
+                    args, kwargs, receipt, unreconciled=False, pos_call_name=latest.name, doctype=sale_doctype
+                )
+            return _close_sale(receipt, draft_name, kwargs.get("data"))
+        prepare_sale_payment_change(receipt, invoice)
+        receipt = frappe.get_doc("POS Fiscal Receipt", receipt.name)
+
     pos_call = inflight_sale_call(receipt.name) if action == "reuse" else None
     if not pos_call:
+        had_sale_call = receipt_had_sale_call(receipt.name)
         pos_call = create_pos_call(
             command="sale",
             pos_station=profile.pos_station,
@@ -136,9 +151,12 @@ def submit_invoice(*args, **kwargs):
         serial = (pos_call.payload.get("device") or {}).get("serial_number")
         if serial and not receipt.device_serial:
             receipt.db_set("device_serial", serial, update_modified=False)
-        begin_attempt(receipt)
+        if not had_sale_call:
+            begin_attempt(receipt)
     elif draft_name and not pos_call.invoice_name:
         frappe.db.set_value("POS Call", pos_call.name, "invoice_name", draft_name, update_modified=False)
+
+    frappe.db.commit()
 
     try:
         status = pos_call.status if pos_call.status in ("Completed", "Failed") else None
@@ -149,6 +167,19 @@ def submit_invoice(*args, **kwargs):
             )
         if status != "Completed":
             status = frappe.db.get_value("POS Call", pos_call.name, "status")
+
+        if status == "Canceled":
+            current = inflight_sale_call(receipt.name) or latest_sale_call(receipt.name)
+            if current and current.name != pos_call.name:
+                pos_call = current
+                status = current.status
+                if status not in ("Completed", "Failed"):
+                    status = wait_for_pos_call_result_short(
+                        pos_call.name,
+                        timeout=SHORT_WAIT_SECONDS,
+                    )
+                    if status != "Completed":
+                        status = frappe.db.get_value("POS Call", pos_call.name, "status")
 
         if status == "Failed":
             mark_rejected(receipt.name)

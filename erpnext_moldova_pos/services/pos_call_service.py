@@ -3,7 +3,7 @@ import json
 import frappe
 from frappe.utils import now_datetime, get_fullname
 
-from erpnext_moldova_pos.services.pos_command_payload import POS_COMMANDS
+from erpnext_moldova_pos.services.pos_command_payload import POS_COMMANDS, compact_quantities
 from erpnext_moldova_pos.services.pos_station_device_selector import (
 	select_station_device_for_command,
 )
@@ -33,13 +33,15 @@ def create_pos_call(
 
 	device, _app = select_station_device_for_command(pos_station=pos_station, command=command)
 	payload_data = dict(data or {})
-	payload = {
-		"device": {
-			"serial_number": device.serial_number,
-		},
-		"user": get_fullname(frappe.session.user),
-		"data": payload_data,
-	}
+	payload = compact_quantities(
+		{
+			"device": {
+				"serial_number": device.serial_number,
+			},
+			"user": get_fullname(frappe.session.user),
+			"data": payload_data,
+		}
+	)
 	if payload_extra:
 		payload.update(payload_extra)
 
@@ -63,19 +65,16 @@ def create_pos_call(
 	)
 	doc.insert(ignore_permissions=True)
 
-	payload = as_dict(doc.payload)
+	payload = compact_quantities(as_dict(doc.payload))
 	payload.setdefault("data", {})
 	if include_uid:
 		payload["data"]["uid"] = sale_uid or doc.name
 	# db_set does not encode JSON fields; a dict becomes a Python literal in SQL.
 	doc.db_set("payload", json.dumps(payload, default=str), update_modified=False)
 	doc.payload = payload
-	# uid is written above. Publish only after that, and only once the row is Sent,
-	# so push_result can accept the call the socket just delivered.
-	if mark_pos_call_sent(doc.name):
-		doc.status = "Sent"
-		frappe.clear_document_cache("POS Call", doc.name)
-		publish_pos_call(doc)
+	# uid is written above. Notify after commit. The call stays Pending until
+	# pull_calls claims it; the socket event is not the command body.
+	publish_pos_call(doc)
 	return doc
 
 
@@ -91,6 +90,24 @@ def mark_pos_call_sent(pos_call_name: str) -> bool:
 		(pos_call_name,),
 	)
 	return _affected_rows() == 1
+
+
+def cancel_pending_pos_call(pos_call_name: str) -> bool:
+	"""Drop a sale the station has not taken. True only when this request won the update."""
+
+	frappe.db.sql(
+		"""
+		UPDATE `tabPOS Call`
+		SET status = 'Canceled',
+			completed_date = %s
+		WHERE name = %s AND status = 'Pending'
+		""",
+		(now_datetime(), pos_call_name),
+	)
+	applied = _affected_rows() == 1
+	if applied:
+		frappe.clear_document_cache("POS Call", pos_call_name)
+	return applied
 
 
 def complete_pos_call(
@@ -110,7 +127,7 @@ def complete_pos_call(
 			completed_date = %s
 		WHERE name = %s AND status = 'Sent'
 		""",
-		(new_status, json.dumps(result, default=str), now_datetime(), pos_call),
+		(new_status, json.dumps(compact_quantities(dict(result or {})), default=str), now_datetime(), pos_call),
 	)
 	applied = _affected_rows() == 1
 	if applied:
@@ -119,13 +136,13 @@ def complete_pos_call(
 
 
 def call_message(doc) -> dict:
-	"""Body shared by the socket event and one pull_calls element.
+	"""Body of one pull_calls element.
 
 	Station payload stays device, user and data. Opening context lives on the
 	call so a late Completed can still create POS Opening Shift.
 	"""
 
-	payload = dict(as_dict(doc.payload))
+	payload = compact_quantities(dict(as_dict(doc.payload)))
 	payload.pop("opening_context", None)
 	return {
 		"pos_call": doc.name,
@@ -135,7 +152,7 @@ def call_message(doc) -> dict:
 
 
 def publish_pos_call(doc) -> None:
-	"""Notify the station user after commit. The call stays queued until push_result."""
+	"""Wake the station after commit. The command itself is taken with pull_calls."""
 
 	service_user = frappe.db.get_value("POS Station", doc.pos_station, "service_user")
 	if not service_user:
@@ -143,7 +160,7 @@ def publish_pos_call(doc) -> None:
 
 	frappe.publish_realtime(
 		"pos_call",
-		call_message(doc),
+		{"pos_call": doc.name},
 		user=service_user,
 		after_commit=True,
 	)

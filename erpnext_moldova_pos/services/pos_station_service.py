@@ -18,8 +18,10 @@ TERMINAL_STATUSES = ("Completed", "Failed")
 def get_pending_calls_for_station(pos_station: str, request_headers: str, request_data: dict, limit: int = 10) -> list[dict]:
 	"""Return open calls for the station.
 
-	Sent calls are redelivered until push_result, without a second claim.
-	Pending calls are claimed here. A Pending row is returned only if this request marked it Sent.
+	This is the only place a call becomes Sent. New calls stay Pending until
+	this request claims them. Sent calls are redelivered until push_result,
+	without a second claim. A Pending row is returned only if this request
+	marked it Sent.
 	"""
 
 	sent = frappe.get_all(

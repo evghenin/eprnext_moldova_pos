@@ -1,7 +1,7 @@
 import frappe
 from frappe.utils import now_datetime, add_to_date
 
-from erpnext_moldova_pos.services.pos_call_service import mark_pos_call_sent, publish_pos_call
+from erpnext_moldova_pos.services.pos_call_service import publish_pos_call
 
 DEFAULT_MAX_EXECUTION_SECONDS = 300  # 5 minutes
 
@@ -33,15 +33,11 @@ def mark_timed_out_pos_calls():
             continue
 
         if pos_call.command == "sale":
-            # A sale stays queued until the station answers. push_result still accepts Sent.
-            if pos_call.status == "Pending":
-                if mark_pos_call_sent(pos_call.name):
-                    pos_call.status = "Sent"
-                    frappe.clear_document_cache("POS Call", pos_call.name)
-                    publish_pos_call(pos_call)
-            elif pos_call.status == "Sent":
+            # A sale stays queued until the station answers. Notify again;
+            # pull_calls is what marks Sent. Status itself does not change.
+            status = frappe.db.get_value("POS Call", pos_call.name, "status")
+            if status in ("Pending", "Sent"):
                 publish_pos_call(pos_call)
-            if pos_call.status in ("Pending", "Sent"):
                 frappe.db.set_value(
                     "POS Call",
                     pos_call.name,
